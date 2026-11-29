@@ -6,6 +6,19 @@ const { securityHeaders, rateLimit, sanitizeBody } = require('./middleware/secur
 const app = express();
 const PORT = process.env.PORT || 3001;
 
+// En Render la app está detrás de un proxy. Sin esto, req.ip es la dirección
+// del proxy y el límite de peticiones contaba a todos los usuarios como uno
+// solo. Se confía solo en el último salto: confiar en toda la cadena dejaría
+// a cualquiera falsear su IP con la cabecera X-Forwarded-For.
+app.set('trust proxy', Number(process.env.TRUST_PROXY_HOPS ?? 1));
+
+// Express 4 no captura los errores de los manejadores async: un error fuera
+// del try rechazaba una promesa sin dueño y Node terminaba el proceso,
+// tumbando el servicio para todos. Se registra y el servidor sigue.
+process.on('unhandledRejection', (err) => {
+  console.error('[unhandledRejection]', err?.message || err);
+});
+
 // CORS — permite localhost y cualquier IP de red local (192.168.x.x, 10.x.x.x, 172.16-31.x.x)
 // En producción sobreescribir con la variable CORS_ORIGIN
 const allowedOrigins = (process.env.CORS_ORIGIN || '')

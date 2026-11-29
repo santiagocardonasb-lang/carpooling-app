@@ -11,7 +11,7 @@ module.exports = (req, res, next) => {
   if (!token) return res.status(401).json({ error: 'Token requerido' });
 
   try {
-    const decoded = jwt.verify(token, SECRET);
+    const decoded = jwt.verify(token, SECRET, { algorithms: ['HS256'] });
     if (!decoded.id) return res.status(401).json({ error: 'Token inválido' });
     req.user = decoded;
     next();

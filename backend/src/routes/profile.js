@@ -66,11 +66,16 @@ router.get('/', auth, async (req, res) => {
 
 router.put('/', auth, async (req, res) => {
   const { name, phone } = req.body;
-  if (!name) return res.status(400).json({ error: 'El nombre es requerido' });
+  // Mismas reglas que en el registro. Antes aquí solo se exigía que existiera,
+  // así que el perfil aceptaba lo que el registro rechazaba.
+  if (typeof name !== 'string' || name.trim().length < 2 || name.length > 100)
+    return res.status(400).json({ error: 'El nombre debe tener entre 2 y 100 caracteres' });
+  if (phone && (typeof phone !== 'string' || !/^[+\d\s-]{7,20}$/.test(phone)))
+    return res.status(400).json({ error: 'Teléfono inválido' });
   try {
     const result = await query(
       'UPDATE users SET name=$1, phone=$2 WHERE id=$3 RETURNING id, name, email, phone, avatar, car_brand, car_color, car_plate',
-      [name, phone || null, req.user.id]
+      [name.trim(), phone || null, req.user.id]
     );
     res.json(result.rows[0]);
   } catch (err) {
@@ -81,6 +86,8 @@ router.put('/', auth, async (req, res) => {
 
 router.put('/vehicle', auth, async (req, res) => {
   const { car_brand, car_color, car_plate } = req.body;
+  if ([car_brand, car_color, car_plate].some(v => v != null && typeof v !== 'string'))
+    return res.status(400).json({ error: 'Datos del vehículo inválidos' });
 
   // Normalizar igual que el frontend, para que "abc 123" y "ABC123" sean
   // la misma placa y la comparación de duplicados no se escape por formato.
@@ -116,7 +123,7 @@ router.put('/vehicle', auth, async (req, res) => {
 
 router.put('/password', auth, async (req, res) => {
   const { current_password, new_password } = req.body;
-  if (!current_password || !new_password)
+  if (typeof current_password !== 'string' || !current_password || !new_password)
     return res.status(400).json({ error: 'Contraseña actual y nueva son requeridas' });
   const pwError = validatePassword(new_password);
   if (pwError) return res.status(400).json({ error: pwError });
@@ -124,6 +131,7 @@ router.put('/password', auth, async (req, res) => {
   try {
     const result = await query('SELECT * FROM users WHERE id=$1', [req.user.id]);
     const user = result.rows[0];
+    if (!user) return res.status(401).json({ error: 'Sesión inválida' });
     if (!bcrypt.compareSync(current_password, user.password))
       return res.status(400).json({ error: 'La contraseña actual es incorrecta' });
 
@@ -151,7 +159,9 @@ router.put('/role', auth, async (req, res) => {
 
 router.put('/avatar', auth, async (req, res) => {
   const { avatar } = req.body;
-  if (!avatar) return res.status(400).json({ error: 'Avatar requerido' });
+  // El tipo se comprueba antes de usar .startsWith: con un número, la llamada
+  // lanzaba fuera del try y el error tumbaba el proceso entero.
+  if (typeof avatar !== 'string' || !avatar) return res.status(400).json({ error: 'Avatar requerido' });
   if (avatar.length > 2_800_000)
     return res.status(400).json({ error: 'La imagen es demasiado grande (máx. 2MB)' });
   if (!avatar.startsWith('data:image/'))

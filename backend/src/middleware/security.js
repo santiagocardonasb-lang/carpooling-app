@@ -21,7 +21,11 @@ function rateLimit({ windowMs = 60_000, max = 60, message = 'Demasiadas solicitu
   }, windowMs).unref?.();
 
   return (req, res, next) => {
-    const key = (req.ip || req.connection?.remoteAddress || 'unknown') + ':' + req.path;
+    // La ruta se normaliza porque Express la enruta sin distinguir mayúsculas
+    // ni barra final: con la ruta tal cual, "/LOGIN" y "/login/" llegaban al
+    // mismo manejador pero tenían cada una su propio cupo de intentos.
+    const path = req.path.toLowerCase().replace(/\/+$/, '') || '/';
+    const key = (req.ip || req.connection?.remoteAddress || 'unknown') + ':' + path;
     const now = Date.now();
     let bucket = buckets.get(key);
     if (!bucket || bucket.reset < now) bucket = { count: 0, reset: now + windowMs };
@@ -48,6 +52,10 @@ function sanitizeBody(req, res, next) {
   const skipFields = new Set(['avatar']);
 
   function clean(value, field) {
+    // Arreglos y objetos no tienen uso en ningún formulario de la app y se
+    // saltaban los topes de longitud: un campo de texto podía guardar 8 MB.
+    if (value !== null && typeof value === 'object')
+      throw new Error(`Campo ${field} tiene un formato inválido`);
     if (typeof value !== 'string') return value;
     if (skipFields.has(field)) {
       if (value.length > limits.avatar) throw new Error(`Campo ${field} demasiado grande`);
@@ -61,6 +69,7 @@ function sanitizeBody(req, res, next) {
   }
 
   try {
+    if (Array.isArray(req.body)) throw new Error('Formato de solicitud inválido');
     if (req.body && typeof req.body === 'object') {
       for (const k of Object.keys(req.body)) {
         req.body[k] = clean(req.body[k], k);

@@ -7,6 +7,22 @@ const { paging } = require('../utils/paging');
 
 const router = express.Router();
 
+/**
+ * Cambio de estado que solo se aplica si la reserva sigue en el estado que se
+ * comprobó. Antes el UPDATE filtraba solo por id: dos peticiones simultáneas
+ * pasaban la misma comprobación y las dos devolvían los cupos al viaje.
+ * Si otra petición ganó la carrera, no se toca nada y se responde 409.
+ */
+class StaleState extends Error {}
+async function moveStatus(db, sql, params) {
+  const r = await db.query(sql, params);
+  if (r.rowCount === 0) throw new StaleState();
+}
+const STALE = { error: 'La reserva cambió de estado. Actualiza la pantalla.' };
+
+// Devolver cupos sin pasar del total del viaje, como red de seguridad.
+const RETURN_SEATS = 'UPDATE rides SET seats_available=LEAST(seats, seats_available+$1) WHERE id=$2';
+
 // Reservas del pasajero autenticado
 router.get('/my', auth, async (req, res) => {
   const { limit, offset } = paging(req, { def: 100, max: 200 });
@@ -98,7 +114,7 @@ router.patch('/:id/accept', auth, async (req, res) => {
     if (!ride || ride.driver_id !== req.user.id) return res.status(403).json({ error: 'No autorizado' });
     if (booking.status !== 'pending') return res.status(400).json({ error: 'Solo se pueden aceptar solicitudes pendientes' });
 
-    await query("UPDATE bookings SET status='confirmed' WHERE id=$1", [req.params.id]);
+    await moveStatus({ query }, "UPDATE bookings SET status='confirmed' WHERE id=$1 AND status='pending'", [req.params.id]);
     await query(
       'INSERT INTO notifications (user_id, type, title, message, related_id) VALUES ($1,$2,$3,$4,$5)',
       [booking.passenger_id, 'booking_accepted', '¡Reserva confirmada!',
@@ -106,6 +122,7 @@ router.patch('/:id/accept', auth, async (req, res) => {
     );
     res.json({ message: 'Solicitud aceptada' });
   } catch (err) {
+    if (err instanceof StaleState) return res.status(409).json(STALE);
     console.error('accept:', err);
     res.status(500).json({ error: 'Error interno del servidor' });
   }
@@ -124,8 +141,8 @@ router.patch('/:id/reject', auth, async (req, res) => {
     if (booking.status !== 'pending') return res.status(400).json({ error: 'Solo se pueden rechazar solicitudes pendientes' });
 
     await withTransaction(async (client) => {
-      await client.query("UPDATE bookings SET status='rejected' WHERE id=$1", [req.params.id]);
-      await client.query('UPDATE rides SET seats_available=seats_available+$1 WHERE id=$2', [booking.seats, booking.ride_id]);
+      await moveStatus(client, "UPDATE bookings SET status='rejected' WHERE id=$1 AND status='pending'", [req.params.id]);
+      await client.query(RETURN_SEATS, [booking.seats, booking.ride_id]);
     });
 
     await query(
@@ -135,6 +152,7 @@ router.patch('/:id/reject', auth, async (req, res) => {
     );
     res.json({ message: 'Solicitud rechazada' });
   } catch (err) {
+    if (err instanceof StaleState) return res.status(409).json(STALE);
     console.error('reject:', err);
     res.status(500).json({ error: 'Error interno del servidor' });
   }
@@ -152,7 +170,7 @@ router.patch('/:id/start', auth, async (req, res) => {
     if (!ride || ride.driver_id !== req.user.id) return res.status(403).json({ error: 'No autorizado' });
     if (booking.status !== 'confirmed') return res.status(400).json({ error: 'Solo se inician viajes confirmados' });
 
-    await query("UPDATE bookings SET status='in_progress', started_at=NOW() WHERE id=$1", [req.params.id]);
+    await moveStatus({ query }, "UPDATE bookings SET status='in_progress', started_at=NOW() WHERE id=$1 AND status='confirmed'", [req.params.id]);
     await query(
       'INSERT INTO notifications (user_id, type, title, message, related_id) VALUES ($1,$2,$3,$4,$5)',
       [booking.passenger_id, 'booking_started', 'Viaje iniciado',
@@ -160,6 +178,7 @@ router.patch('/:id/start', auth, async (req, res) => {
     );
     res.json({ message: 'Viaje iniciado' });
   } catch (err) {
+    if (err instanceof StaleState) return res.status(409).json(STALE);
     console.error('start:', err);
     res.status(500).json({ error: 'Error interno del servidor' });
   }
@@ -179,8 +198,12 @@ router.patch('/:id/complete', auth, async (req, res) => {
       return res.status(400).json({ error: 'Solo se completan viajes en curso o confirmados' });
 
     await withTransaction(async (client) => {
-      await client.query("UPDATE bookings SET status='completed', completed_at=NOW() WHERE id=$1", [req.params.id]);
-      await client.query('UPDATE rides SET seats_available=seats_available+$1 WHERE id=$2', [booking.seats, booking.ride_id]);
+      // Al terminar se borra la última posición del conductor: ya no sirve
+      // para el viaje y no hay razón para que el pasajero la siga viendo.
+      await moveStatus(client,
+        `UPDATE bookings SET status='completed', completed_at=NOW(), driver_lat=NULL, driver_lng=NULL
+         WHERE id=$1 AND status IN ('in_progress','confirmed')`, [req.params.id]);
+      await client.query(RETURN_SEATS, [booking.seats, booking.ride_id]);
     });
 
     await query(
@@ -190,6 +213,7 @@ router.patch('/:id/complete', auth, async (req, res) => {
     );
     res.json({ message: 'Viaje completado' });
   } catch (err) {
+    if (err instanceof StaleState) return res.status(409).json(STALE);
     console.error('complete:', err);
     res.status(500).json({ error: 'Error interno del servidor' });
   }
@@ -269,16 +293,17 @@ router.patch('/:id/passenger-decline', auth, async (req, res) => {
     const passenger = passengerRes.rows[0];
 
     await withTransaction(async (client) => {
-      await client.query(
+      await moveStatus(client,
         caps.cancelMetadata
           ? `UPDATE bookings
              SET status='cancelled', cancelled_by='passenger', cancelled_at=NOW(),
-                 cancel_notice_hours=$2
-             WHERE id=$1`
-          : "UPDATE bookings SET status='cancelled' WHERE id=$1",
+                 cancel_notice_hours=$2, driver_lat=NULL, driver_lng=NULL
+             WHERE id=$1 AND status IN ('confirmed','in_progress')`
+          : `UPDATE bookings SET status='cancelled', driver_lat=NULL, driver_lng=NULL
+             WHERE id=$1 AND status IN ('confirmed','in_progress')`,
         caps.cancelMetadata ? [booking.id, noticeHours(ride.date, ride.time)] : [booking.id]
       );
-      await client.query('UPDATE rides SET seats_available=seats_available+$1 WHERE id=$2', [booking.seats, booking.ride_id]);
+      await client.query(RETURN_SEATS, [booking.seats, booking.ride_id]);
     });
 
     await query(
@@ -288,6 +313,7 @@ router.patch('/:id/passenger-decline', auth, async (req, res) => {
     );
     res.json({ ok: true });
   } catch (err) {
+    if (err instanceof StaleState) return res.status(409).json(STALE);
     console.error('passenger-decline:', err);
     res.status(500).json({ error: 'Error interno del servidor' });
   }
@@ -310,7 +336,9 @@ router.patch('/:id/passenger-ready', auth, async (req, res) => {
     const ride = rideRes.rows[0];
     const passenger = passengerRes.rows[0];
 
-    await query('UPDATE bookings SET passenger_ready=1 WHERE id=$1', [booking.id]);
+    await moveStatus({ query },
+      "UPDATE bookings SET passenger_ready=1 WHERE id=$1 AND status='confirmed' AND COALESCE(passenger_ready,0)=0",
+      [booking.id]);
     await query(
       'INSERT INTO notifications (user_id, type, title, message, related_id) VALUES ($1,$2,$3,$4,$5)',
       [ride.driver_id, 'passenger_ready', 'Pasajero listo',
@@ -318,6 +346,7 @@ router.patch('/:id/passenger-ready', auth, async (req, res) => {
     );
     res.json({ ok: true });
   } catch (err) {
+    if (err instanceof StaleState) return res.status(409).json(STALE);
     console.error('passenger-ready:', err);
     res.status(500).json({ error: 'Error interno del servidor' });
   }
@@ -337,19 +366,20 @@ router.delete('/:id', auth, async (req, res) => {
     const notice = noticeHours(rideRes.rows[0]?.date, rideRes.rows[0]?.time);
 
     await withTransaction(async (client) => {
-      await client.query(
+      await moveStatus(client,
         caps.cancelMetadata
           ? `UPDATE bookings
              SET status='cancelled', cancelled_by='passenger', cancelled_at=NOW(), cancel_notice_hours=$2
-             WHERE id=$1`
-          : "UPDATE bookings SET status='cancelled' WHERE id=$1",
+             WHERE id=$1 AND status IN ('pending','confirmed')`
+          : "UPDATE bookings SET status='cancelled' WHERE id=$1 AND status IN ('pending','confirmed')",
         caps.cancelMetadata ? [req.params.id, notice] : [req.params.id]
       );
-      await client.query('UPDATE rides SET seats_available=seats_available+$1 WHERE id=$2', [booking.seats, booking.ride_id]);
+      await client.query(RETURN_SEATS, [booking.seats, booking.ride_id]);
     });
 
     res.json({ message: 'Reserva cancelada', late: isLate(notice) });
   } catch (err) {
+    if (err instanceof StaleState) return res.status(409).json(STALE);
     console.error('booking DELETE:', err);
     res.status(500).json({ error: 'Error interno del servidor' });
   }

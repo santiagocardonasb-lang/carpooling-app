@@ -58,6 +58,14 @@ async function fetchRoute(from: [number, number], to: [number, number]) {
   }
 }
 
+/** Etiqueta del popup armada como nodo de texto: lo que traiga nunca se interpreta como HTML. */
+function popupLabel(text: string): HTMLElement {
+  const span = document.createElement('span');
+  span.style.cssText = 'color:#18181b;font-size:12px;font-weight:600';
+  span.textContent = text;
+  return span;
+}
+
 function formatEta(seconds: number): string {
   if (seconds <= 0) return 'Llegando...';
   const mins = Math.round(seconds / 60);
@@ -225,8 +233,10 @@ export default function TripMap({ driverLat, driverLng, destination, isDriver, f
     destMarkerRef.current = new maplibregl.Marker({ element: el, anchor: 'center' })
       .setLngLat(destCoords)
       .setPopup(
+        // El destino lo escribe el conductor: va como texto y no como HTML,
+        // para que no pueda ejecutar código en el navegador del pasajero.
         new maplibregl.Popup({ offset: 16, closeButton: false })
-          .setHTML(`<span style="color:#18181b;font-size:12px;font-weight:600">📍 ${destination}</span>`)
+          .setDOMContent(popupLabel(`📍 ${destination}`))
       )
       .addTo(mapRef.current);
   }, [mapReady, destCoords, destination, isLight]);

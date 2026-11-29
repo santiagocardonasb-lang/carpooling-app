@@ -1,6 +1,17 @@
 const { query, withTransaction } = require('./db');
 const { caps } = require('./utils/schema');
 
+// Fecha y hora de salida de un viaje único como timestamp de Bogotá, o NULL si
+// el texto guardado no tiene el formato esperado. Sin el CASE, un solo viaje
+// con una hora como "x" hacía fallar la consulta completa cada minuto, y
+// dejaban de salir los recordatorios y la expiración de todos los demás.
+// Las rutas ya validan el formato al guardar; esto protege las filas viejas.
+const DEPARTURE = `
+  (CASE
+     WHEN date::text ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' AND time ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$'
+     THEN ((date::text || ' ' || time)::timestamp AT TIME ZONE 'America/Bogota')
+   END)`;
+
 // 1) Auto-completar viajes en curso por más de 6 horas
 async function autoCompleteStaleTrips() {
   const stale = await query(`
@@ -12,8 +23,13 @@ async function autoCompleteStaleTrips() {
   for (const b of stale.rows) {
     try {
       await withTransaction(async (client) => {
-        await client.query("UPDATE bookings SET status='completed', completed_at=NOW() WHERE id=$1", [b.id]);
-        await client.query('UPDATE rides SET seats_available=seats_available+$1 WHERE id=$2', [b.seats, b.ride_id]);
+        // Solo si sigue en curso: el conductor pudo completarla mientras tanto,
+        // y devolver los cupos dos veces inflaría el viaje.
+        const r = await client.query(
+          `UPDATE bookings SET status='completed', completed_at=NOW(), driver_lat=NULL, driver_lng=NULL
+           WHERE id=$1 AND status='in_progress'`, [b.id]);
+        if (r.rowCount === 0) throw new Error('ya no estaba en curso');
+        await client.query('UPDATE rides SET seats_available=LEAST(seats, seats_available+$1) WHERE id=$2', [b.seats, b.ride_id]);
       });
       await query(
         'INSERT INTO notifications (user_id, type, title, message, related_id) VALUES ($1,$2,$3,$4,$5)',
@@ -33,12 +49,12 @@ async function sendDepartureReminders() {
   const ridesRes = await query(`
     SELECT * FROM rides
     WHERE status='active' AND is_recurring=0 AND reminder_sent=0
-      AND ((date::text || ' ' || time)::timestamp AT TIME ZONE 'America/Bogota')
-          BETWEEN NOW() + INTERVAL '13 minutes' AND NOW() + INTERVAL '17 minutes'
+      AND ${DEPARTURE} BETWEEN NOW() + INTERVAL '13 minutes' AND NOW() + INTERVAL '17 minutes'
   `);
 
   for (const ride of ridesRes.rows) {
     if (!ride.time) continue;
+    try {
 
     const pbRes = await query(
       "SELECT id, passenger_id FROM bookings WHERE ride_id=$1 AND status='confirmed'",
@@ -57,6 +73,9 @@ async function sendDepartureReminders() {
     );
     await query('UPDATE rides SET reminder_sent=1 WHERE id=$1', [ride.id]);
     console.log(`[scheduler] recordatorio ride ${ride.id} (${pbRes.rows.length + 1} usuarios)`);
+    } catch (e) {
+      console.error(`[scheduler] recordatorio ride ${ride.id}:`, e.message);
+    }
   }
 }
 
@@ -68,8 +87,7 @@ async function expirePastRides() {
     SELECT id, origin, destination, driver_id
     FROM rides
     WHERE status='active' AND is_recurring=0
-      AND ((date::text || ' ' || time)::timestamp AT TIME ZONE 'America/Bogota')
-          < NOW() - INTERVAL '1 hour'
+      AND ${DEPARTURE} < NOW() - INTERVAL '1 hour'
   `);
 
   for (const ride of expiredRes.rows) {

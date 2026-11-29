@@ -4,7 +4,10 @@ const auth = require('../middleware/auth');
 const { caps } = require('../utils/schema');
 const { noticeHours, isLate } = require('../utils/cancellation');
 const { paging } = require('../utils/paging');
-const { stripAccents } = require('../utils/validation');
+const {
+  stripAccents, escapeLike, isNonEmptyText,
+  isValidDate, isValidTime, isValidDays, isValidSeats, isValidPrice,
+} = require('../utils/validation');
 
 const router = express.Router();
 
@@ -22,11 +25,13 @@ const SORTS = {
 router.get('/', async (req, res) => {
   const { origin, destination, date, vehicle_type, max_price } = req.query;
   const { limit, offset } = paging(req, { def: 50, max: 100 });
-  const sort = SORTS[req.query.sort] || SORTS.time;
+  // hasOwn y no SORTS[...] a secas: con "constructor" o "toString" el objeto
+  // devolvía un miembro heredado y la consulta fallaba con un 500.
+  const sort = Object.hasOwn(SORTS, req.query.sort) ? SORTS[req.query.sort] : SORTS.time;
 
   let sql = `
     SELECT r.*,
-           u.name as driver_name, u.phone as driver_phone,
+           u.name as driver_name,
            u.car_brand, u.car_color, u.car_plate,
            COALESCE(
              (SELECT ROUND(AVG(rt.rating)::numeric, 1)::float
@@ -37,6 +42,8 @@ router.get('/', async (req, res) => {
     JOIN users u ON r.driver_id = u.id
     WHERE r.status = 'active' AND r.seats_available > 0
   `;
+  // El teléfono del conductor no va en esta consulta: la búsqueda es pública
+  // y no exige sesión. Quien reserva lo recibe en sus reservas confirmadas.
   const params = [];
   let idx = 1;
 
@@ -47,12 +54,12 @@ router.get('/', async (req, res) => {
 
   if (origin) {
     sql += ` AND LOWER(translate(r.origin, $${idx}, $${idx+1})) LIKE $${idx+2}`;
-    params.push(ACCENTS_FROM, ACCENTS_TO, `%${stripAccents(origin)}%`);
+    params.push(ACCENTS_FROM, ACCENTS_TO, `%${escapeLike(stripAccents(origin))}%`);
     idx += 3;
   }
   if (destination) {
     sql += ` AND LOWER(translate(r.destination, $${idx}, $${idx+1})) LIKE $${idx+2}`;
-    params.push(ACCENTS_FROM, ACCENTS_TO, `%${stripAccents(destination)}%`);
+    params.push(ACCENTS_FROM, ACCENTS_TO, `%${escapeLike(stripAccents(destination))}%`);
     idx += 3;
   }
   if (vehicle_type) {
@@ -163,20 +170,39 @@ router.get('/:id/requests', auth, async (req, res) => {
   }
 });
 
+/**
+ * Valida el cuerpo de crear o editar un viaje. Devuelve los campos con error,
+ * o null si todo sirve.
+ *
+ * Comprueba tipo y formato, no solo presencia. Antes un número en `origin`
+ * hacía que `.trim()` lanzara fuera del try y tumbara el proceso, y una hora
+ * como "x" quedaba guardada y rompía la consulta del planificador para todos.
+ */
+function invalidRideFields(body) {
+  const { origin, destination, date, time, seats, price, description, vehicle_type, is_recurring, days_of_week } = body;
+  const bad = {};
+  if (!isNonEmptyText(origin))      bad.origin = true;
+  if (!isNonEmptyText(destination)) bad.destination = true;
+  if (!isValidTime(time))           bad.time = true;
+  if (!isValidSeats(seats))         bad.seats = true;
+  if (!isValidPrice(price))         bad.price = true;
+  if (is_recurring) {
+    if (!isValidDays(days_of_week)) bad.days_of_week = true;
+  } else if (!isValidDate(date)) {
+    bad.date = true;
+  }
+  if (description != null && typeof description !== 'string') bad.description = true;
+  if (vehicle_type != null && !['car', 'moto'].includes(vehicle_type)) bad.vehicle_type = true;
+  return Object.keys(bad).length ? bad : null;
+}
+
 // Crear viaje
 router.post('/', auth, async (req, res) => {
   const { origin, destination, date, time, seats, price, description, vehicle_type, is_recurring, days_of_week } = req.body;
 
-  const missingFields = {};
-  if (!origin?.trim())        missingFields.origin = true;
-  if (!destination?.trim())   missingFields.destination = true;
-  if (!time)                  missingFields.time = true;
-  if (!seats || isNaN(Number(seats)) || Number(seats) < 1) missingFields.seats = true;
-  if (price === undefined || price === null || price === '' || isNaN(Number(price))) missingFields.price = true;
-  if (!is_recurring && !date) missingFields.date = true;
-  if (is_recurring && (!days_of_week || days_of_week.length === 0)) missingFields.days_of_week = true;
-  if (Object.keys(missingFields).length > 0)
-    return res.status(400).json({ error: 'Completa los campos requeridos', fields: missingFields });
+  const missingFields = invalidRideFields(req.body);
+  if (missingFields)
+    return res.status(400).json({ error: 'Revisa los campos marcados', fields: missingFields });
 
   try {
     const result = await query(`
@@ -191,7 +217,7 @@ router.post('/', auth, async (req, res) => {
       description?.trim() || null,
       vehicle_type || 'car',
       is_recurring ? 1 : 0,
-      days_of_week || null,
+      is_recurring ? days_of_week : null,
     ]);
     res.json(result.rows[0]);
   } catch (err) {
@@ -211,15 +237,9 @@ router.put('/:id', auth, async (req, res) => {
 
     const { origin, destination, date, time, seats, price, description, vehicle_type, is_recurring, days_of_week } = req.body;
 
-    const missingFields = {};
-    if (!origin?.trim())        missingFields.origin = true;
-    if (!destination?.trim())   missingFields.destination = true;
-    if (!time)                  missingFields.time = true;
-    if (!seats || isNaN(Number(seats)) || Number(seats) < 1) missingFields.seats = true;
-    if (price === undefined || price === null || price === '' || isNaN(Number(price))) missingFields.price = true;
-    if (!is_recurring && !date) missingFields.date = true;
-    if (Object.keys(missingFields).length > 0)
-      return res.status(400).json({ error: 'Completa los campos requeridos', fields: missingFields });
+    const missingFields = invalidRideFields(req.body);
+    if (missingFields)
+      return res.status(400).json({ error: 'Revisa los campos marcados', fields: missingFields });
 
     const confirmedRes = await query(
       "SELECT COALESCE(SUM(seats),0) as total FROM bookings WHERE ride_id=$1 AND status IN ('pending','confirmed')",
@@ -241,7 +261,7 @@ router.put('/:id', auth, async (req, res) => {
       is_recurring ? null : (date || null),
       time, newSeats, newSeats - confirmedSeats,
       Number(price), description?.trim() || null,
-      vehicle_type || 'car', is_recurring ? 1 : 0, days_of_week || null,
+      vehicle_type || 'car', is_recurring ? 1 : 0, is_recurring ? days_of_week : null,
       req.params.id,
     ]);
     res.json(result.rows[0]);

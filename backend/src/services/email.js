@@ -6,10 +6,14 @@
 //   MAIL_FROM      correo remitente ya verificado en Brevo
 //   MAIL_FROM_NAME nombre visible del remitente (opcional)
 
+const { escapeHtml } = require('../utils/validation');
+
 const BREVO_URL = 'https://api.brevo.com/v3/smtp/email';
 
 function resetCodeTemplate(name, code, intro) {
-  const firstName = (name || '').split(' ')[0] || '';
+  // El nombre lo escribe el usuario y va dentro de HTML: sin escapar, un
+  // nombre con etiquetas inyectaba marcado en el correo.
+  const firstName = escapeHtml((name || '').split(' ')[0] || '');
   return `
 <div style="font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;background:#f4f4f5;padding:32px 16px">
   <div style="max-width:440px;margin:0 auto;background:#ffffff;border-radius:16px;padding:32px;border:1px solid #e4e4e7">
